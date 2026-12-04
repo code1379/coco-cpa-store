@@ -55,8 +55,8 @@ let
           pkgs.fetchFromGitHub {
             owner = "cxy2730";
             repo = "CLIProxyAPI-freetier2api-plugin";
-            rev = "0a718a6d463507a7fef886ee22ce61ee5a973f4f";
-            hash = "sha256-VOeDypYRAl0LsFWDJG/sdmFYrV3RaADkXweblOdYRAQ=";
+            rev = "fc2635eb2ef16e278ac174df1da90c7e2056f928";
+            hash = "sha256-dIkUnDIQd4A/h7YhYJdCKy3Y+kxFFgd32rGHZMC38PQ=";
           }
         else
           builtins.path {
