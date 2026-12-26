@@ -1,15 +1,14 @@
 package main
 
 import (
-	"encoding/json"
 	"net/http"
 	"strings"
 	"testing"
 	"time"
 
-	"github.com/router-for-me/CLIProxyAPI/v8/sdk/pluginabi"
 	"github.com/router-for-me/CLIProxyAPI/v8/sdk/pluginapi"
 	"github.com/tidwall/gjson"
+	"github.com/whexy/whexy-cpa-store/pluginkit/host"
 )
 
 func fakeJWTExpiring(t *testing.T, lifetime time.Duration) string {
@@ -41,18 +40,9 @@ func base64Raw(raw []byte) string {
 	return out.String()
 }
 
-func installZedHost(t *testing.T) *fakeHost {
+func installZedHost(t *testing.T) {
 	t.Helper()
-	fake := installFakeHost(t)
-	fake.handle(pluginabi.MethodHostHTTPOperationOpen, func(json.RawMessage) (any, error) {
-		return map[string]any{"operation_id": "op-1"}, nil
-	})
-	fake.handle(pluginabi.MethodHostHTTPCancel, func(json.RawMessage) (any, error) { return map[string]any{}, nil })
-	fake.handle(pluginabi.MethodHostHTTPDo, func(payload json.RawMessage) (any, error) {
-		var req hostHTTPRequest
-		if errUnmarshal := json.Unmarshal(payload, &req); errUnmarshal != nil {
-			return nil, errUnmarshal
-		}
+	installHost(t).HandleHTTP(func(req pluginapi.HTTPRequest) (pluginapi.HTTPResponse, error) {
 		switch {
 		case strings.HasSuffix(req.URL, "/client/llm_tokens"):
 			return pluginapi.HTTPResponse{StatusCode: 200, Body: mustJSON(t, map[string]any{"token": fakeJWTExpiring(t, time.Hour)})}, nil
@@ -75,7 +65,6 @@ func installZedHost(t *testing.T) *fakeHost {
 		}
 		return pluginapi.HTTPResponse{StatusCode: 404, Body: []byte("unexpected " + req.URL)}, nil
 	})
-	return fake
 }
 
 func TestExecutorExecuteClaude(t *testing.T) {
@@ -109,54 +98,51 @@ func TestExecutorExecuteClaude(t *testing.T) {
 }
 
 func TestExecutorPlanRestrictionIsNotAuthFailure(t *testing.T) {
-	fake := installFakeHost(t)
-	fake.handle(pluginabi.MethodHostHTTPOperationOpen, func(json.RawMessage) (any, error) {
-		return map[string]any{"operation_id": "op"}, nil
-	})
-	fake.handle(pluginabi.MethodHostHTTPCancel, func(json.RawMessage) (any, error) { return map[string]any{}, nil })
-	fake.handle(pluginabi.MethodHostHTTPDo, func(payload json.RawMessage) (any, error) {
-		var req hostHTTPRequest
-		_ = json.Unmarshal(payload, &req)
-		switch {
-		case strings.HasSuffix(req.URL, "/client/llm_tokens"):
-			return pluginapi.HTTPResponse{StatusCode: 200, Body: mustJSON(t, map[string]any{"token": fakeJWTExpiring(t, time.Hour)})}, nil
-		case strings.HasSuffix(req.URL, "/models"):
-			return pluginapi.HTTPResponse{StatusCode: 200, Body: mustJSON(t, map[string]any{"models": []any{map[string]any{"id": "claude-opus-5-5", "provider": "anthropic"}}})}, nil
-		case strings.HasSuffix(req.URL, "/completions"):
-			return pluginapi.HTTPResponse{StatusCode: 403, Body: []byte(`Access to model "claude-opus-5-5" is not included in your plan`)}, nil
-		}
-		return pluginapi.HTTPResponse{StatusCode: 404}, nil
-	})
-	useSettings(t, defaultSettings())
-	payload := mustJSON(t, map[string]any{"model": "claude-opus-5-5", "max_tokens": 10, "messages": []any{map[string]any{"role": "user", "content": "hi"}}})
-	req := rpcExecutorRequest{ExecutorRequest: pluginapi.ExecutorRequest{
-		AuthID:       "a",
-		Model:        "zed/claude-opus-5-5",
-		Format:       "claude",
-		SourceFormat: "claude",
-		Payload:      payload,
-		StorageJSON:  testAuthJSON(t),
-	}}
-	raw, _ := executorExecute(mustJSON(t, req))
-	env := decodeEnvelope(t, raw)
-	if env.OK || env.Error == nil {
-		t.Fatalf("expected failure envelope: %s", raw)
+	cases := []struct {
+		body   string
+		status int
+	}{
+		// A 400 never cools the account down.
+		{`Access to model "claude-opus-5-5" is not included in your plan`, http.StatusBadRequest},
+		// An account-wide failure keeps its 403 so CPA moves on.
+		{`Your plan has expired`, http.StatusForbidden},
 	}
-	if env.Error.HTTPStatus != http.StatusBadRequest {
-		t.Fatalf("status = %d, want 400 so the account is not cooled down: %s", env.Error.HTTPStatus, raw)
+	for _, c := range cases {
+		installHost(t).HandleHTTP(func(req pluginapi.HTTPRequest) (pluginapi.HTTPResponse, error) {
+			switch {
+			case strings.HasSuffix(req.URL, "/client/llm_tokens"):
+				return pluginapi.HTTPResponse{StatusCode: 200, Body: mustJSON(t, map[string]any{"token": fakeJWTExpiring(t, time.Hour)})}, nil
+			case strings.HasSuffix(req.URL, "/models"):
+				return pluginapi.HTTPResponse{StatusCode: 200, Body: mustJSON(t, map[string]any{"models": []any{map[string]any{"id": "claude-opus-5-5", "provider": "anthropic"}}})}, nil
+			case strings.HasSuffix(req.URL, "/completions"):
+				return pluginapi.HTTPResponse{StatusCode: 403, Body: []byte(c.body)}, nil
+			}
+			return pluginapi.HTTPResponse{StatusCode: 404}, nil
+		})
+		useSettings(t, defaultSettings())
+		payload := mustJSON(t, map[string]any{"model": "claude-opus-5-5", "max_tokens": 10, "messages": []any{map[string]any{"role": "user", "content": "hi"}}})
+		req := rpcExecutorRequest{ExecutorRequest: pluginapi.ExecutorRequest{
+			AuthID:       "a",
+			Model:        "zed/claude-opus-5-5",
+			Format:       "claude",
+			SourceFormat: "claude",
+			Payload:      payload,
+			StorageJSON:  testAuthJSON(t),
+		}}
+		raw, _ := executorExecute(mustJSON(t, req))
+		env := decodeEnvelope(t, raw)
+		if env.OK || env.Error == nil {
+			t.Fatalf("expected failure envelope: %s", raw)
+		}
+		if env.Error.HTTPStatus != c.status {
+			t.Errorf("%q: status = %d, want %d: %s", c.body, env.Error.HTTPStatus, c.status, raw)
+		}
 	}
 }
 
-func claudeModelHost(t *testing.T, completions string) *fakeHost {
+func claudeModelHost(t *testing.T, completions string) {
 	t.Helper()
-	fake := installFakeHost(t)
-	fake.handle(pluginabi.MethodHostHTTPOperationOpen, func(json.RawMessage) (any, error) {
-		return map[string]any{"operation_id": "op"}, nil
-	})
-	fake.handle(pluginabi.MethodHostHTTPCancel, func(json.RawMessage) (any, error) { return map[string]any{}, nil })
-	fake.handle(pluginabi.MethodHostHTTPDo, func(payload json.RawMessage) (any, error) {
-		var req hostHTTPRequest
-		_ = json.Unmarshal(payload, &req)
+	installHost(t).HandleHTTP(func(req pluginapi.HTTPRequest) (pluginapi.HTTPResponse, error) {
 		switch {
 		case strings.HasSuffix(req.URL, "/client/llm_tokens"):
 			return pluginapi.HTTPResponse{StatusCode: 200, Body: mustJSON(t, map[string]any{"token": fakeJWTExpiring(t, time.Hour)})}, nil
@@ -167,7 +153,6 @@ func claudeModelHost(t *testing.T, completions string) *fakeHost {
 		}
 		return pluginapi.HTTPResponse{StatusCode: 404}, nil
 	})
-	return fake
 }
 
 func TestExecutorRejectsFailedNonStreamingGeneration(t *testing.T) {
@@ -204,14 +189,7 @@ func TestExecutorRejectsTruncatedNonStreamingGeneration(t *testing.T) {
 }
 
 func TestExecutorCatalogFailureKeepsStatus(t *testing.T) {
-	fake := installFakeHost(t)
-	fake.handle(pluginabi.MethodHostHTTPOperationOpen, func(json.RawMessage) (any, error) {
-		return map[string]any{"operation_id": "op"}, nil
-	})
-	fake.handle(pluginabi.MethodHostHTTPCancel, func(json.RawMessage) (any, error) { return map[string]any{}, nil })
-	fake.handle(pluginabi.MethodHostHTTPDo, func(payload json.RawMessage) (any, error) {
-		var req hostHTTPRequest
-		_ = json.Unmarshal(payload, &req)
+	installHost(t).HandleHTTP(func(req pluginapi.HTTPRequest) (pluginapi.HTTPResponse, error) {
 		switch {
 		case strings.HasSuffix(req.URL, "/client/llm_tokens"):
 			return pluginapi.HTTPResponse{StatusCode: 200, Body: mustJSON(t, map[string]any{"token": fakeJWTExpiring(t, time.Hour)})}, nil
@@ -237,15 +215,9 @@ func TestExecutorCatalogFailureKeepsStatus(t *testing.T) {
 }
 
 func TestExecutorRevokedLoginIsUnauthorized(t *testing.T) {
-	fake := installFakeHost(t)
-	fake.handle(pluginabi.MethodHostHTTPOperationOpen, func(json.RawMessage) (any, error) {
-		return map[string]any{"operation_id": "op"}, nil
-	})
-	fake.handle(pluginabi.MethodHostHTTPCancel, func(json.RawMessage) (any, error) { return map[string]any{}, nil })
+	fake := installHost(t)
 	mints := 0
-	fake.handle(pluginabi.MethodHostHTTPDo, func(payload json.RawMessage) (any, error) {
-		var req hostHTTPRequest
-		_ = json.Unmarshal(payload, &req)
+	fake.HandleHTTP(func(req pluginapi.HTTPRequest) (pluginapi.HTTPResponse, error) {
 		switch {
 		case strings.HasSuffix(req.URL, "/client/llm_tokens"):
 			// The first JWT serves the catalog; the login is revoked before
@@ -276,15 +248,9 @@ func TestExecutorRevokedLoginIsUnauthorized(t *testing.T) {
 }
 
 func TestExecutorAppliesThinkingSuffix(t *testing.T) {
-	fake := installFakeHost(t)
-	fake.handle(pluginabi.MethodHostHTTPOperationOpen, func(json.RawMessage) (any, error) {
-		return map[string]any{"operation_id": "op"}, nil
-	})
-	fake.handle(pluginabi.MethodHostHTTPCancel, func(json.RawMessage) (any, error) { return map[string]any{}, nil })
+	fake := installHost(t)
 	var completions gjson.Result
-	fake.handle(pluginabi.MethodHostHTTPDo, func(payload json.RawMessage) (any, error) {
-		var req hostHTTPRequest
-		_ = json.Unmarshal(payload, &req)
+	fake.HandleHTTP(func(req pluginapi.HTTPRequest) (pluginapi.HTTPResponse, error) {
 		switch {
 		case strings.HasSuffix(req.URL, "/client/llm_tokens"):
 			return pluginapi.HTTPResponse{StatusCode: 200, Body: mustJSON(t, map[string]any{"token": fakeJWTExpiring(t, time.Hour)})}, nil
@@ -322,5 +288,37 @@ func TestSplitModelSuffix(t *testing.T) {
 	model, suffix = splitModelSuffix("zed/gpt-6-luna")
 	if model != "zed/gpt-6-luna" || suffix != "" {
 		t.Fatalf("split = %q %q", model, suffix)
+	}
+}
+
+func TestCatalogRetriesOnlyGatewayUnauthorized(t *testing.T) {
+	for _, rejected := range []string{"/client/users/me", "/client/llm_tokens", "/models"} {
+		t.Run(rejected, func(t *testing.T) {
+			fake := installHost(t)
+			var calls []string
+			fake.HandleHTTP(func(req pluginapi.HTTPRequest) (pluginapi.HTTPResponse, error) {
+				path := strings.TrimPrefix(req.URL, defaultBaseURL)
+				calls = append(calls, path)
+				if path == rejected && len(calls) <= 2 {
+					return pluginapi.HTTPResponse{StatusCode: http.StatusUnauthorized}, nil
+				}
+				if path == "/client/llm_tokens" {
+					return pluginapi.HTTPResponse{StatusCode: 200, Body: []byte(`{"token":"fresh"}`)}, nil
+				}
+				return pluginapi.HTTPResponse{StatusCode: 200, Body: []byte(`{"models":[{"id":"test","provider":"anthropic"}]}`)}, nil
+			})
+			cred := newCredential("1", "login", "system", "org", "", "")
+			if rejected == "/client/users/me" {
+				cred.OrganizationID = ""
+			}
+			models, err := catalogFor(t.Context(), host.Detached(), defaultSettings(), cred, false)
+			if rejected == "/models" {
+				if err != nil || len(models) != 1 || strings.Join(calls, ",") != "/client/llm_tokens,/models,/client/llm_tokens,/models" {
+					t.Fatalf("gateway retry: calls %v, models %v, error %v", calls, models, err)
+				}
+			} else if len(calls) != 1 || err == nil || !strings.Contains(err.Error(), "Sign in again") {
+				t.Fatalf("account rejection: calls %v, error %v", calls, err)
+			}
+		})
 	}
 }
